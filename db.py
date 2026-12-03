@@ -1,269 +1,440 @@
-"""Review records per business and account, with a permanent per-account ledger."""
-import random
 import sqlite3
-import time
-import uuid
 from contextlib import contextmanager
 
-class Store:
-    def __init__(self, path): self.path = str(path)
+DB_PATH = "reviews.db"
 
-    @contextmanager
-    def transaction(self, write=False):
-        c = sqlite3.connect(self.path, timeout=10)
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA foreign_keys=ON")
-        c.execute("PRAGMA busy_timeout=10000")
-        try:
-            if write: c.execute("BEGIN IMMEDIATE")
-            yield c
-            c.commit()
-        except Exception:
-            c.rollback()
-            raise
-        finally:
-            c.close()
 
-    def initialize(self):
-        with self.transaction() as c:
-            c.execute("PRAGMA journal_mode=WAL")
-            c.executescript("""
-            CREATE TABLE IF NOT EXISTS accounts (
-                id TEXT PRIMARY KEY,email TEXT UNIQUE,label TEXT NOT NULL,
-                proxy_name TEXT NOT NULL DEFAULT '',connection_state TEXT NOT NULL DEFAULT 'new',
-                active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)));
+@contextmanager
+def get_db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    with get_db() as conn:
+        conn.executescript("""
             CREATE TABLE IF NOT EXISTS businesses (
-                id INTEGER PRIMARY KEY,cid TEXT NOT NULL UNIQUE,name TEXT NOT NULL,
-                url TEXT NOT NULL,archived INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS reviews (
-                id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),
-                account_id TEXT NOT NULL REFERENCES accounts(id),stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
-                notes TEXT NOT NULL DEFAULT '',text TEXT NOT NULL DEFAULT '',
-                state TEXT NOT NULL DEFAULT 'draft' CHECK(state IN
-                ('draft','queued','preparing','submitting','submitted','uncertain','needs_action','cancelled')),
-                message TEXT NOT NULL DEFAULT '',created REAL NOT NULL,updated REAL NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,submitted_at REAL,version INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS connections (
-                id INTEGER PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id),
-                state TEXT NOT NULL DEFAULT 'queued',message TEXT NOT NULL DEFAULT '');
-            CREATE UNIQUE INDEX IF NOT EXISTS one_connection ON connections(account_id)
-                WHERE state IN ('queued','running');
-            CREATE TABLE IF NOT EXISTS login_attempts (
-                address TEXT PRIMARY KEY,failures INTEGER NOT NULL,window_start REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS worker_health (id INTEGER PRIMARY KEY CHECK(id=1),heartbeat REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY,review_id INTEGER,action TEXT NOT NULL,created REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS proxy_pacing (
-                proxy_name TEXT PRIMARY KEY,last_submitted REAL,next_allowed REAL);
-            """)
-            self._migrate_reviews(c)
-            c.execute("CREATE INDEX IF NOT EXISTS idx_reviews_business ON reviews(business_id)")
-            c.execute("CREATE INDEX IF NOT EXISTS idx_reviews_account_business ON reviews(account_id,business_id)")
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
 
-    def _migrate_reviews(self, c):
-        """Legacy databases allowed only one review per business (UNIQUE business_id).
-        Rebuild the table without that restriction, preserving every existing record."""
-        row = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
-        if not row or "UNIQUE REFERENCES businesses" not in row[0]:
-            return
-        c.executescript("""
-        CREATE TABLE reviews_v2 (
-            id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL REFERENCES businesses(id),
-            account_id TEXT NOT NULL REFERENCES accounts(id),stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
-            notes TEXT NOT NULL DEFAULT '',text TEXT NOT NULL DEFAULT '',
-            state TEXT NOT NULL DEFAULT 'draft' CHECK(state IN
-            ('draft','queued','preparing','submitting','submitted','uncertain','needs_action','cancelled')),
-            message TEXT NOT NULL DEFAULT '',created REAL NOT NULL,updated REAL NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,submitted_at REAL,version INTEGER NOT NULL DEFAULT 0);
-        INSERT INTO reviews_v2 SELECT id,business_id,account_id,stars,notes,text,state,message,
-            created,updated,attempts,submitted_at,version FROM reviews;
-        DROP TABLE reviews;
-        ALTER TABLE reviews_v2 RENAME TO reviews;
+            -- Global email pool (not tied to any business)
+            CREATE TABLE IF NOT EXISTS emails (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                totp_secret TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- Per-business review jobs: one row per (email, business) run
+            CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_id INTEGER NOT NULL,
+                business_id INTEGER NOT NULL,
+                status TEXT DEFAULT 'pending',
+                review_text TEXT,
+                star_rating INTEGER,
+                review_type TEXT DEFAULT 'medium',
+                review_language TEXT DEFAULT 'English',
+                reviewed_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (email_id) REFERENCES emails(id),
+                FOREIGN KEY (business_id) REFERENCES businesses(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS review_configs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                business_id INTEGER UNIQUE NOT NULL,
+                business_description TEXT DEFAULT '',
+                review_style TEXT DEFAULT '',
+                star_1_count INTEGER DEFAULT 0,
+                star_2_count INTEGER DEFAULT 0,
+                star_3_count INTEGER DEFAULT 0,
+                star_4_count INTEGER DEFAULT 0,
+                star_5_count INTEGER DEFAULT 0,
+                delay_seconds INTEGER DEFAULT 60,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (business_id) REFERENCES businesses(id)
+            );
         """)
 
-    def all(self, table):
-        if table not in ("accounts","businesses","reviews","connections"):
-            raise ValueError("Invalid table.")
-        with self.transaction() as c:
-            return [dict(r) for r in c.execute("SELECT * FROM " + table + " ORDER BY id")]
 
-    def account(self, account_id, active=True):
-        with self.transaction() as c:
-            r = c.execute("SELECT * FROM accounts WHERE id=? AND (?=0 OR active=1)",
-                          (account_id,int(active))).fetchone()
-            return dict(r) if r else None
+# ── Businesses ────────────────────────────────────────────────────────────────
 
-    def add_account(self, email, label, proxy_name=""):
-        aid = uuid.uuid4().hex
-        with self.transaction(True) as c:
-            c.execute("INSERT INTO accounts(id,email,label,proxy_name) VALUES(?,?,?,?)",
-                      (aid,email,label,proxy_name))
-        return aid
+def get_all_businesses():
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT b.*,
+                   COUNT(CASE WHEN r.status = 'reviewed' THEN 1 END) AS reviewed_count,
+                   COUNT(r.id) AS assigned_emails
+            FROM businesses b
+            LEFT JOIN reviews r ON r.business_id = b.id
+            GROUP BY b.id
+            ORDER BY b.created_at DESC
+        """).fetchall()
+        return [dict(r) for r in rows]
 
-    def delete_account(self, aid):
-        with self.transaction(True) as c:
-            if c.execute("SELECT 1 FROM reviews WHERE account_id=? AND state IN ('preparing','submitting')",(aid,)).fetchone():
-                raise ValueError("Account is in use.")
-            c.execute("UPDATE reviews SET state='needs_action',message='Choose another account.',version=version+1 WHERE account_id=? AND state IN ('draft','queued')",(aid,))
-            c.execute("UPDATE connections SET state='cancelled' WHERE account_id=? AND state='queued'",(aid,))
-            c.execute("UPDATE accounts SET active=0,email=NULL,label='Removed account',proxy_name='',connection_state='removed' WHERE id=?",(aid,))
 
-    def add_business(self, name, cid, url):
-        with self.transaction(True) as c:
-            return c.execute("INSERT INTO businesses(name,cid,url) VALUES(?,?,?)",(name,cid,url)).lastrowid
+def get_business(business_id):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM businesses WHERE id = ?", (business_id,)
+        ).fetchone()
+        return dict(row) if row else None
 
-    def business(self, bid):
-        with self.transaction() as c:
-            r=c.execute("SELECT * FROM businesses WHERE id=?",(bid,)).fetchone()
-            return dict(r) if r else None
 
-    def review(self, bid):
-        """Most recently updated review record for a business (convenience/compatibility)."""
-        with self.transaction() as c:
-            r=c.execute("SELECT * FROM reviews WHERE business_id=? ORDER BY updated DESC LIMIT 1",(bid,)).fetchone()
-            return dict(r) if r else None
+def add_business(name, url):
+    with get_db() as conn:
+        conn.execute("INSERT INTO businesses (name, url) VALUES (?, ?)", (name, url))
 
-    def reviews_for_business(self, bid):
-        with self.transaction() as c:
-            return [dict(r) for r in c.execute(
-                "SELECT * FROM reviews WHERE business_id=? ORDER BY updated DESC",(bid,))]
 
-    def review_by_id(self, rid):
-        with self.transaction() as c:
-            r=c.execute("SELECT * FROM reviews WHERE id=?",(rid,)).fetchone()
-            return dict(r) if r else None
+def delete_business(business_id):
+    with get_db() as conn:
+        conn.execute("DELETE FROM reviews WHERE business_id = ?", (business_id,))
+        conn.execute("DELETE FROM review_configs WHERE business_id = ?", (business_id,))
+        conn.execute("DELETE FROM businesses WHERE id = ?", (business_id,))
 
-    def has_reviewed(self, aid, bid):
-        """Permanent per-account ledger: has this account already submitted for this business?"""
-        with self.transaction() as c:
-            return bool(c.execute(
-                "SELECT 1 FROM reviews WHERE account_id=? AND business_id=? AND state='submitted'",
-                (aid,bid)).fetchone())
 
-    def save_review(self, rid, bid, aid, stars, notes, text, version):
-        with self.transaction(True) as c:
-            if not c.execute("SELECT 1 FROM accounts WHERE id=? AND active=1",(aid,)).fetchone():
-                raise ValueError("Select an active account.")
-            if rid:
-                r = c.execute("SELECT * FROM reviews WHERE id=?",(rid,)).fetchone()
-                if not r or r["business_id"] != bid:
-                    raise ValueError("Refresh the page and try again.")
-                if r["state"] not in ("draft","needs_action","cancelled"):
-                    raise ValueError("This review cannot be edited in its current state.")
-                if r["version"] != version:
-                    raise ValueError("This review changed in another window. Refresh and try again.")
-                c.execute("UPDATE reviews SET account_id=?,stars=?,notes=?,text=?,state='draft',message='',updated=?,version=version+1 WHERE id=?",
-                          (aid,stars,notes,text,time.time(),r["id"]))
-                return r["id"]
-            if version != -1: raise ValueError("Refresh before creating this review.")
-            return c.execute("INSERT INTO reviews(business_id,account_id,stars,notes,text,created,updated) VALUES(?,?,?,?,?,?,?)",
-                             (bid,aid,stars,notes,text,time.time(),time.time())).lastrowid
+# ── Global Email Pool ─────────────────────────────────────────────────────────
 
-    def queue(self, rid, version):
-        with self.transaction(True) as c:
-            r=c.execute("SELECT r.*,a.connection_state,a.active FROM reviews r JOIN accounts a ON a.id=r.account_id WHERE r.id=?",(rid,)).fetchone()
-            if not r or r["state"]!="draft" or r["version"]!=version:
-                raise ValueError("Save the current draft before queuing.")
-            if not r["active"] or r["connection_state"]!="connected":
-                raise ValueError("Connect the selected Google account first.")
-            if not r["text"].strip(): raise ValueError("Write or generate your review first.")
-            if c.execute("SELECT 1 FROM reviews WHERE account_id=? AND business_id=? AND state='submitted'",
-                         (r["account_id"],r["business_id"])).fetchone():
-                raise ValueError("This account has already submitted a review for this business. Choose another account.")
-            c.execute("UPDATE reviews SET state='queued',message='',updated=?,version=version+1 WHERE id=?",(time.time(),r["id"]))
+def get_all_emails():
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM emails ORDER BY created_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
-    def transition(self, rid, expected, state, message=""):
-        with self.transaction(True) as c:
-            r=c.execute("SELECT state FROM reviews WHERE id=?",(rid,)).fetchone()
-            if not r or r["state"] not in expected:
-                raise ValueError("Review state changed. Refresh and try again.")
-            c.execute("UPDATE reviews SET state=?,message=?,updated=?,version=version+1,submitted_at=CASE WHEN ?='submitted' THEN ? ELSE submitted_at END WHERE id=?",
-                      (state,message,time.time(),state,time.time(),rid))
-            c.execute("INSERT INTO events(review_id,action,created) VALUES(?,?,?)",(rid,state,time.time()))
 
-    def record_submission(self, proxy_name, min_delay_minutes, max_delay_minutes):
-        """Book the per-proxy random cooldown after a successful submission.
-        Accounts without a named proxy share the direct home connection as ''."""
-        with self.transaction(True) as c:
-            now=time.time()
-            delay=random.uniform(min_delay_minutes,max_delay_minutes)*60
-            c.execute("INSERT INTO proxy_pacing VALUES(?,?,?) ON CONFLICT(proxy_name) DO UPDATE SET last_submitted=excluded.last_submitted,next_allowed=excluded.next_allowed",
-                      (proxy_name,now,now+delay))
+def count_emails():
+    with get_db() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM emails").fetchone()
+        return row["cnt"]
 
-    def claim(self, now=None, proxy_cap=3, account_cap=2):
-        now = time.time() if now is None else now
-        day = now - 86400
-        with self.transaction(True) as c:
-            r=c.execute("""SELECT r.*,b.name,b.url,b.cid,a.email,a.proxy_name
-                FROM reviews r JOIN businesses b ON b.id=r.business_id
-                JOIN accounts a ON a.id=r.account_id
-                LEFT JOIN proxy_pacing p ON p.proxy_name=a.proxy_name
-                WHERE r.state='queued' AND a.active=1
-                AND (p.next_allowed IS NULL OR p.next_allowed<=?)
-                AND NOT EXISTS (SELECT 1 FROM reviews s WHERE s.account_id=r.account_id
-                    AND s.business_id=r.business_id AND s.state='submitted')
-                AND NOT EXISTS (SELECT 1 FROM reviews s2 WHERE s2.account_id=r.account_id
-                    AND s2.business_id=r.business_id AND s2.state IN ('preparing','submitting'))
-                AND (SELECT COUNT(*) FROM reviews r2 JOIN accounts a2 ON a2.id=r2.account_id
-                    WHERE a2.proxy_name=a.proxy_name AND r2.state='submitted' AND r2.submitted_at>?) < ?
-                AND (SELECT COUNT(*) FROM reviews r3 WHERE r3.account_id=r.account_id
-                    AND r3.state='submitted' AND r3.submitted_at>?) < ?
-                ORDER BY r.created LIMIT 1""",
-                (now,day,proxy_cap,day,account_cap)).fetchone()
-            if not r: return None
-            c.execute("UPDATE reviews SET state='preparing',attempts=attempts+1,updated=?,version=version+1 WHERE id=?",(time.time(),r["id"]))
-            return dict(r)
 
-    def recover(self):
-        # Only called while holding the exclusive worker-process lock.
-        with self.transaction(True) as c:
-            c.execute("UPDATE reviews SET state='uncertain',message='Worker stopped during submission. Check Google before deciding what happened.',version=version+1 WHERE state='submitting'")
-            c.execute("UPDATE reviews SET state='needs_action',message='Worker stopped before submission. Inspect and requeue the draft.',version=version+1 WHERE state='preparing'")
-            c.execute("UPDATE connections SET state='failed',message='Connection interrupted. Connect again.' WHERE state='running'")
-            c.execute("UPDATE accounts SET connection_state='new' WHERE connection_state='connecting'")
+def count_queued_for_business(business_id):
+    """Number of emails already pending or reviewing for this business."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM reviews WHERE business_id = ? AND status IN ('pending','reviewing')",
+            (business_id,),
+        ).fetchone()
+        return row["cnt"]
 
-    def connect(self, aid):
-        with self.transaction(True) as c:
-            c.execute("INSERT INTO connections(account_id) VALUES(?)",(aid,))
 
-    def claim_connection(self):
-        with self.transaction(True) as c:
-            r=c.execute("SELECT q.id AS connection_id,a.* FROM connections q JOIN accounts a ON a.id=q.account_id WHERE q.state='queued' AND a.active=1 ORDER BY q.id LIMIT 1").fetchone()
-            if not r: return None
-            c.execute("UPDATE connections SET state='running' WHERE id=?",(r["connection_id"],))
-            c.execute("UPDATE accounts SET connection_state='connecting' WHERE id=?",(r["id"],))
-            return dict(r)
+def count_reviewed_for_business(business_id):
+    """Number of emails that have already successfully reviewed this business."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM reviews WHERE business_id = ? AND status = 'reviewed'",
+            (business_id,),
+        ).fetchone()
+        return row["cnt"]
 
-    def connection_done(self, qid, aid, connected):
-        with self.transaction(True) as c:
-            c.execute("UPDATE connections SET state=?,message=? WHERE id=?",
-                      ("done" if connected else "failed","" if connected else "Sign-in was not confirmed. Try Connect again.",qid))
-            c.execute("UPDATE accounts SET connection_state=? WHERE id=? AND active=1",("connected" if connected else "new",aid))
 
-    def heartbeat(self):
-        with self.transaction(True) as c:
-            c.execute("INSERT INTO worker_health VALUES(1,?) ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat",(time.time(),))
+def add_email(email, password, totp_secret=None):
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id FROM emails WHERE email = ?", (email,)
+        ).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO emails (email, password, totp_secret) VALUES (?, ?, ?)",
+                (email, password, totp_secret),
+            )
+            return True
+        else:
+            conn.execute(
+                "UPDATE emails SET password = ?, totp_secret = ? WHERE email = ?",
+                (password, totp_secret, email),
+            )
+            return False
 
-    def health(self):
-        with self.transaction() as c:
-            r=c.execute("SELECT heartbeat FROM worker_health WHERE id=1").fetchone()
-            return bool(r and time.time()-r[0]<60)
 
-    def login_blocked(self, address, now=None):
-        now=time.time() if now is None else now
-        with self.transaction() as c:
-            r=c.execute("SELECT * FROM login_attempts WHERE address=?",(address,)).fetchone()
-            return bool(r and r["failures"]>=5 and now-r["window_start"]<900)
+def delete_email(email_id):
+    with get_db() as conn:
+        conn.execute("DELETE FROM reviews WHERE email_id = ?", (email_id,))
+        conn.execute("DELETE FROM emails WHERE id = ?", (email_id,))
 
-    def failed_login(self, address, now=None):
-        now=time.time() if now is None else now
-        with self.transaction(True) as c:
-            r=c.execute("SELECT * FROM login_attempts WHERE address=?",(address,)).fetchone()
-            current=r and now-r["window_start"]<900
-            count=r["failures"]+1 if current else 1
-            start=r["window_start"] if current else now
-            c.execute("INSERT INTO login_attempts VALUES(?,?,?) ON CONFLICT(address) DO UPDATE SET failures=excluded.failures,window_start=excluded.window_start",(address,count,start))
 
-    def clear_login(self, address):
-        with self.transaction(True) as c:
-            c.execute("DELETE FROM login_attempts WHERE address=?",(address,))
+# ── Per-business Reviews ──────────────────────────────────────────────────────
+
+def get_reviews_for_business(business_id):
+    """Returns all review jobs for a business joined with email credentials."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT r.*, e.email, e.password, e.totp_secret
+               FROM reviews r
+               JOIN emails e ON e.id = r.email_id
+               WHERE r.business_id = ?
+               ORDER BY r.created_at ASC""",
+            (business_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_pending_reviews(business_id):
+    """Emails assigned to this business run that haven't been posted yet.
+    Excludes emails that have been flagged after too many failures.
+    """
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT r.*, e.email, e.password, e.totp_secret
+               FROM reviews r
+               JOIN emails e ON e.id = r.email_id
+               WHERE r.business_id = ? AND r.status = 'pending'
+                 AND e.flagged = 0
+               ORDER BY r.created_at ASC""",
+            (business_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_review_jobs(business_id, star_list, type_list=None, language_list=None, allowed_email_ids=None):
+    """
+    Assign emails from the global pool to this business run.
+    star_list is an ordered list like [5, 5, 4, 4, 1] — one entry per email.
+    type_list is an ordered list like ['short', 'long', 'no_text', 'medium'].
+    language_list is an ordered list like ['English', 'Spanish', 'French'].
+    allowed_email_ids: optional list of email IDs to restrict assignment to.
+                       If None, all emails in the pool are eligible.
+    All three lists are pre-shuffled by the caller for randomness.
+    Already-pending emails are skipped and counted separately.
+    Returns (newly_created, already_pending).
+    """
+    n = len(star_list)
+    # Pad type_list with 'medium' if shorter than star_list
+    effective_types = list(type_list or [])
+    while len(effective_types) < n:
+        effective_types.append('medium')
+    effective_types = effective_types[:n]
+
+    # Pad language_list with 'English' if shorter than star_list
+    effective_langs = list(language_list or [])
+    while len(effective_langs) < n:
+        effective_langs.append('English')
+    effective_langs = effective_langs[:n]
+
+    with get_db() as conn:
+        # Emails already assigned to this business with pending status
+        pending_email_ids = {
+            r["email_id"]
+            for r in conn.execute(
+                "SELECT email_id FROM reviews WHERE business_id = ? AND status = 'pending'",
+                (business_id,),
+            ).fetchall()
+        }
+
+        # Emails already assigned to this business (any status)
+        used = {
+            r["email_id"]
+            for r in conn.execute(
+                "SELECT email_id FROM reviews WHERE business_id = ?", (business_id,)
+            ).fetchall()
+        }
+
+        # Pull enough fresh emails from the pool
+        all_emails = conn.execute(
+            "SELECT id FROM emails ORDER BY created_at ASC"
+        ).fetchall()
+        available = [
+            r["id"] for r in all_emails
+            if r["id"] not in used
+            and (allowed_email_ids is None or r["id"] in set(allowed_email_ids))
+        ]
+
+        count = 0
+        for idx, (star, rtype, lang) in enumerate(zip(star_list, effective_types, effective_langs)):
+            if idx >= len(available):
+                break
+            conn.execute(
+                "INSERT INTO reviews (email_id, business_id, star_rating, review_type, review_language, status) "
+                "VALUES (?, ?, ?, ?, ?, 'pending')",
+                (available[idx], business_id, star, rtype, lang),
+            )
+            count += 1
+        return count, len(pending_email_ids)
+
+
+def get_businesses_with_pending():
+    """Return list of business_ids that have at least one pending review job."""
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT business_id FROM reviews WHERE status = 'pending'"
+        ).fetchall()
+        return [r["business_id"] for r in rows]
+
+
+def migrate_add_delay_seconds():
+    """Add delay_seconds column if it doesn't exist (safe to call multiple times)."""
+    with get_db() as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(review_configs)").fetchall()]
+        if "delay_seconds" not in cols:
+            conn.execute(
+                "ALTER TABLE review_configs ADD COLUMN delay_seconds INTEGER DEFAULT 60"
+            )
+
+
+def migrate_add_review_type_language():
+    """Add review_type and review_language columns to reviews table (safe to call multiple times)."""
+    with get_db() as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()]
+        if "review_type" not in cols:
+            conn.execute("ALTER TABLE reviews ADD COLUMN review_type TEXT DEFAULT 'medium'")
+        if "review_language" not in cols:
+            conn.execute("ALTER TABLE reviews ADD COLUMN review_language TEXT DEFAULT 'English'")
+
+
+def migrate_add_totp_secret():
+    """Add totp_secret column to emails table (safe to call multiple times)."""
+    with get_db() as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(emails)").fetchall()]
+        if "totp_secret" not in cols:
+            conn.execute("ALTER TABLE emails ADD COLUMN totp_secret TEXT")
+
+
+def migrate_add_email_fail_tracking():
+    """Add fail_count and flagged columns to emails table (safe to call multiple times)."""
+    with get_db() as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(emails)").fetchall()]
+        if "fail_count" not in cols:
+            conn.execute("ALTER TABLE emails ADD COLUMN fail_count INTEGER DEFAULT 0")
+        if "flagged" not in cols:
+            conn.execute("ALTER TABLE emails ADD COLUMN flagged INTEGER DEFAULT 0")
+
+
+def increment_email_fail_count(email_id, threshold=5):
+    """Increment the fail counter for an email.
+    If it reaches *threshold*, mark the email as flagged and set all its
+    pending/reviewing review jobs to 'flagged' so they are never retried.
+    Returns True if the email was just flagged, False otherwise.
+    """
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE emails SET fail_count = fail_count + 1 WHERE id = ?",
+            (email_id,),
+        )
+        row = conn.execute(
+            "SELECT fail_count, flagged FROM emails WHERE id = ?", (email_id,)
+        ).fetchone()
+        if row and row["fail_count"] >= threshold and not row["flagged"]:
+            conn.execute(
+                "UPDATE emails SET flagged = 1 WHERE id = ?", (email_id,)
+            )
+            conn.execute(
+                "UPDATE reviews SET status = 'flagged' "
+                "WHERE email_id = ? AND status IN ('pending', 'reviewing')",
+                (email_id,),
+            )
+            return True
+        return False
+
+
+def reset_stuck_reviewing():
+    """Reset any jobs stuck in 'reviewing' state back to 'pending'.
+    Called on worker startup to recover from a crash or kill signal."""
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE reviews SET status = 'pending' WHERE status = 'reviewing'"
+        )
+
+
+def reset_review(review_id):
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE reviews SET status = 'pending', review_text = NULL, "
+            "star_rating = NULL, reviewed_at = NULL WHERE id = ?",
+            (review_id,),
+        )
+
+
+def delete_review(review_id):
+    with get_db() as conn:
+        conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+
+
+def update_review_status(review_id, status, review_text=None, star_rating=None):
+    with get_db() as conn:
+        if status == "reviewed":
+            conn.execute(
+                "UPDATE reviews SET status = ?, review_text = ?, star_rating = ?, "
+                "reviewed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (status, review_text, star_rating, review_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE reviews SET status = ?, review_text = ?, star_rating = ? WHERE id = ?",
+                (status, review_text, star_rating, review_id),
+            )
+
+
+# ── Review Config ─────────────────────────────────────────────────────────────
+
+def get_review_config(business_id):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM review_configs WHERE business_id = ?", (business_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def save_review_config(business_id, config):
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id FROM review_configs WHERE business_id = ?", (business_id,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """UPDATE review_configs SET
+                       business_description = ?,
+                       review_style = ?,
+                       star_1_count = ?,
+                       star_2_count = ?,
+                       star_3_count = ?,
+                       star_4_count = ?,
+                       star_5_count = ?,
+                       delay_seconds = ?,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE business_id = ?""",
+                (
+                    config["business_description"],
+                    config["review_style"],
+                    config["star_1_count"],
+                    config["star_2_count"],
+                    config["star_3_count"],
+                    config["star_4_count"],
+                    config["star_5_count"],
+                    config.get("delay_seconds", 60),
+                    business_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO review_configs
+                       (business_id, business_description, review_style,
+                        star_1_count, star_2_count, star_3_count, star_4_count, star_5_count,
+                        delay_seconds)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    business_id,
+                    config["business_description"],
+                    config["review_style"],
+                    config["star_1_count"],
+                    config["star_2_count"],
+                    config["star_3_count"],
+                    config["star_4_count"],
+                    config["star_5_count"],
+                    config.get("delay_seconds", 60),
+                ),
+            )
