@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}Personal Review Manager{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static',filename='app.css') }}">
+<script defer src="{{ url_for('static',filename='app.js') }}"></script></head>
+<body><header><a class="brand" href="{{ url_for('dashboard') }}">Personal Review Manager</a>
+{% if session.get('logged_in') %}<nav><a href="{{ url_for('dashboard') }}">Dashboard</a><a href="{{ url_for('app_settings') }}">Settings</a>
+<form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="quiet">Sign out</button></form></nav>{% endif %}</header>
+<main>{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
+{% block content %}{% endblock %}</main><footer>Personal accounts. Firsthand experiences. One review per account, per business.</footer></body></html>

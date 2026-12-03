@@ -1,0 +1,9 @@
+{% extends "base.html" %}{% block content %}
+<div class="heading"><div><p class="eyebrow">CONNECTIONS</p><h1>Settings</h1></div></div><div class="grid">
+<section class="card"><h2>AI drafting, optional</h2><p>Store your Gemini API key in your operating system’s credential vault. You can also paste a review you wrote or drafted elsewhere.</p><p class="muted">Configured model: {{model}}</p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="kind" value="gemini"><label>Gemini API key<input type="password" name="api_key" required maxlength="512" autocomplete="new-password"></label><button>Save API key</button></form></section>
+<section class="card"><h2>Proxy connection, optional</h2><p>Start with your normal connection. If you choose a provider, save its HTTP(S) endpoint here and use this proxy name when adding an account.</p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="kind" value="proxy">
+<label>Proxy name<input name="name" required maxlength="32" pattern="[a-zA-Z0-9_-]+" placeholder="my-proxy"></label><label>Endpoint<input type="password" name="endpoint" required maxlength="2048" autocomplete="new-password" placeholder="http://username:password@host:port"></label>
+<button>Save proxy</button></form><p class="muted">Credentials are stored in the OS vault. No automatic IP rotation or block-retry loop is configured.</p></section></div>
+{% endblock %}
